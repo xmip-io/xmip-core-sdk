@@ -3,7 +3,7 @@ name = "xmip-core-sdk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-sdk"
+repository = "https://github.com/xmip-io/xmip-core-sdk"
 description = "Simulators and emulators: the media a module is tested on, in process — a serial multi-drop bus first (ADR-0061)."
 publish.workspace = true
 

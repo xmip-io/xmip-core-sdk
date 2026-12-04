@@ -5,7 +5,7 @@ hardware and no network. ADR-0061 placed a local ACME server for the identity
 tests here too; none is written, because the cluster's own authority,
 `xmip-core-provision-internal-ca`, answers ACME and its tests obtain
 certificates from it offline
-([ADR-0061](https://github.com/IlleNilsson/Xmip/blob/main/doc/decision/ADR-0061-a-provider-builds-against-the-sdk.md);
+([ADR-0061](https://github.com/xmip-io/Xmip/blob/main/doc/decision/ADR-0061-a-provider-builds-against-the-sdk.md);
 [built, not in the assembled service](../doc/architecture/estate-map.md#certificate-provisioning)).
 Whether the SDK still holds one is the owner's to say.
 
