@@ -1,7 +1,8 @@
 # xmip-core-sdk
 
 Simulators and emulators: the media a module is tested on, in process, with no
-hardware and no network. ADR-0061 placed a local ACME server for the identity
+hardware and no network. Architecture decision record ADR-0061 placed a local
+Automatic Certificate Management Environment (ACME) server for the identity
 tests here too; none is written, because the cluster's own authority,
 `xmip-core-provision-internal-ca`, answers ACME and its tests obtain
 certificates from it offline
@@ -24,15 +25,18 @@ a contract implements `xmip-core-contract`'s, a transport
 | Module | Simulates | Used by |
 | --- | --- | --- |
 | `sdk::serial` | a multi-drop serial bus: addressed devices, silence, collision, turnaround, unsolicited frames, a lost character, a break | M-Bus meters, HART field devices |
-| `sdk::broadcast` | a medium every node hears: every other node gets each frame, the sender does not, a frame nobody hears is not acknowledged, frames lost on demand | CAN (can-bus, CANopen, ISO-TP, J1939, OBD-II, UDS) |
+| `sdk::broadcast` | a medium every node hears: every other node gets each frame, the sender does not, a frame nobody hears is not acknowledged, frames lost on demand | Controller Area Network (CAN) protocols: can-bus, CANopen, ISO-TP, J1939, OBD-II, UDS |
 
-On the way, in open problem 24: the radios a wireless protocol speaks over.
+Decided and not written: the air a radio protocol speaks over (ADR-0061
+clause 9).
 
 ## A device on the serial bus
 
 A device hears every frame on the bus and answers the ones addressed to it:
 
 ```rust
+use std::sync::Arc;
+
 use sdk::serial::{Bus, Device};
 
 struct Meter;                       // impl Device for Meter { fn hear(..) }
