@@ -23,12 +23,15 @@
 //! the same boundary a real port is. It lived in the serial technology until
 //! 2026-09-24, when simulators moved into the SDK.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use transport::error::{Result, protocol_error};
 use transport::line::Line;
+use xcore::lock::Locked;
 
 /// Something on the bus with an address: a meter, a field device.
 pub trait Device: Send + Sync {
@@ -65,6 +68,15 @@ pub struct Bus {
     sent: Mutex<u32>,
 }
 
+impl fmt::Debug for Bus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bus")
+            .field("name", &self.name)
+            .field("turnaround", &self.turnaround)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Bus {
     /// An empty bus called `name`, which the origin URIs of what crosses it
     /// carry. No turnaround: an answer is there as soon as it is given.
@@ -89,7 +101,7 @@ impl Bus {
 
     /// Put `device` on the bus.
     pub fn attach(&self, device: Arc<dyn Device>) {
-        lock(&self.devices).push(device);
+        self.devices.locked().push(device);
     }
 
     /// A device speaks unasked: `frame` is on the line for the master after
@@ -101,34 +113,40 @@ impl Bus {
     /// Lose one character, the middle one, from every `every`th frame the
     /// master sends, before any device hears it.
     pub fn lose_a_character_every(&self, every: u32) {
-        lock(&self.faults).lose_every = Some(every.max(1));
+        self.faults.locked().lose_every = Some(every.max(1));
     }
 
     /// Hold the line in a break condition: the master's next read meets it.
     pub fn break_the_line(&self) {
-        lock(&self.faults).broken = true;
+        self.faults.locked().broken = true;
     }
 
     fn queue(&self, bytes: Vec<u8>) {
-        lock(&self.to_master).push_back(Pending {
+        self.to_master.locked().push_back(Pending {
             bytes,
             ready: Instant::now() + self.turnaround,
         });
     }
 
-    /// `frame` as the devices hear it, and whether a fault changed it.
-    fn heard(&self, frame: &[u8]) -> (Vec<u8>, bool) {
-        let mut sent = lock(&self.sent);
-        *sent += 1;
-        let lose = lock(&self.faults)
+    /// `frame` as the devices hear it, and whether a fault changed it: the
+    /// frame itself where none did.
+    fn heard<'f>(&self, frame: &'f [u8]) -> (Cow<'f, [u8]>, bool) {
+        let sent = {
+            let mut sent = self.sent.locked();
+            *sent += 1;
+            *sent
+        };
+        let lose = self
+            .faults
+            .locked()
             .lose_every
-            .is_some_and(|every| (*sent).is_multiple_of(every));
+            .is_some_and(|every| sent.is_multiple_of(every));
         if lose && !frame.is_empty() {
             let mut heard = frame.to_vec();
             heard.remove(frame.len() / 2);
-            return (heard, true);
+            return (Cow::Owned(heard), true);
         }
-        (frame.to_vec(), false)
+        (Cow::Borrowed(frame), false)
     }
 }
 
@@ -142,7 +160,7 @@ impl Line for Bus {
     /// overlaid.
     fn transmit(&self, frame: &[u8]) -> Result<()> {
         let (heard, damaged) = self.heard(frame);
-        let devices = lock(&self.devices).clone();
+        let devices = self.devices.locked().clone();
         let mut answers = Vec::new();
         for device in devices {
             match device.hear(&heard) {
@@ -165,13 +183,13 @@ impl Line for Bus {
     /// The next frame on the line within `timeout`, `None` when nothing
     /// comes: silence, or an answer still inside its turnaround.
     fn receive(&self, timeout: Duration) -> Result<Option<Vec<u8>>> {
-        if std::mem::take(&mut lock(&self.faults).broken) {
+        if std::mem::take(&mut self.faults.locked().broken) {
             return Err(protocol_error("a break condition on the line"));
         }
         let deadline = Instant::now() + timeout;
         loop {
             let ready = {
-                let mut waiting = lock(&self.to_master);
+                let mut waiting = self.to_master.locked();
                 match waiting.front() {
                     None => return Ok(None),
                     Some(next) if next.ready <= Instant::now() => {
@@ -202,12 +220,10 @@ fn collided(answers: &[Vec<u8>]) -> Vec<u8> {
         .collect()
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     /// A device that answers `[address, byte + 1]` to `[address, byte]`, and
@@ -309,8 +325,8 @@ mod tests {
         bus.transmit(&[1, 1]).expect("second loses a character");
         assert_eq!(bus.receive(Duration::ZERO).expect("read"), None);
         bus.break_the_line();
-        assert!(bus.receive(Duration::ZERO).is_err(), "a break condition");
+        assert_matches!(bus.receive(Duration::ZERO), Err(_), "a break condition");
         assert_eq!(bus.receive(Duration::ZERO).expect("once"), None);
-        assert!(bus.transmit(&[1, 0xff]).is_err(), "an intact frame refused");
+        assert_matches!(bus.transmit(&[1, 0xff]), Err(_), "an intact frame refused");
     }
 }

@@ -14,6 +14,9 @@ path = "src/lib.rs"
 # The line a simulated bus is, and the failures it answers in: the transport
 # capability's, which every technology on a simulated medium already uses.
 transport = { workspace = true }
+# The estate's one taking of a lock (`lock::Locked`) and its one timed wait
+# (`wake::Watched`), which a reader on a simulated medium waits by.
+xcore = { workspace = true }
 
 [lints]
 workspace = true

@@ -16,16 +16,16 @@
 //! its own trait for the medium, and maps a [`Node`] onto it. Until 2026-09-24
 //! the CAN riders faked one bus with two directed queues per exchange, because
 //! the in-process bus they had returned a node's own frames to it and let two
-//! readers race for one (ADR-0061, simulators in the SDK).
+//! readers race for one (ADR-0061, simulators in the SDK). A waiting reader is
+//! woken by the frame it waits for (`xcore::wake`), never by looking again.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use transport::error::{Result, TransportError};
-
-/// How often a waiting reader looks again.
-const POLL: Duration = Duration::from_millis(1);
+use xcore::wake::Watched;
 
 /// The medium's shared state: each node's arrivals, and what it is told to
 /// lose.
@@ -38,7 +38,15 @@ struct Air<F> {
 /// A broadcast medium carrying frames of type `F`.
 pub struct Medium<F> {
     name: String,
-    air: Arc<Mutex<Air<F>>>,
+    air: Arc<Watched<Air<F>>>,
+}
+
+impl<F> fmt::Debug for Medium<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Medium")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One node on a [`Medium`]: it sends to every other node and reads what
@@ -46,7 +54,16 @@ pub struct Medium<F> {
 pub struct Node<F> {
     name: String,
     index: usize,
-    air: Arc<Mutex<Air<F>>>,
+    air: Arc<Watched<Air<F>>>,
+}
+
+impl<F> fmt::Debug for Node<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Node")
+            .field("name", &self.name)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<F: Clone + Send> Medium<F> {
@@ -55,7 +72,7 @@ impl<F: Clone + Send> Medium<F> {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            air: Arc::new(Mutex::new(Air {
+            air: Arc::new(Watched::new(Air {
                 inboxes: Vec::new(),
                 lose_every: None,
                 carried: 0,
@@ -66,11 +83,14 @@ impl<F: Clone + Send> Medium<F> {
     /// A new node on the medium, hearing what is sent from now on.
     #[must_use]
     pub fn node(&self) -> Node<F> {
-        let mut air = lock(&self.air);
-        air.inboxes.push(VecDeque::new());
+        let index = {
+            let mut air = self.air.lock();
+            air.inboxes.push(VecDeque::new());
+            air.inboxes.len() - 1
+        };
         Node {
             name: self.name.clone(),
-            index: air.inboxes.len() - 1,
+            index,
             air: Arc::clone(&self.air),
         }
     }
@@ -78,7 +98,7 @@ impl<F: Clone + Send> Medium<F> {
     /// Lose every `every`th frame the medium carries: sent, acknowledged by
     /// nobody, heard by nobody.
     pub fn lose_every(&self, every: u32) {
-        lock(&self.air).lose_every = Some(every.max(1));
+        self.air.lock().lose_every = Some(every.max(1));
     }
 }
 
@@ -95,7 +115,7 @@ impl<F: Clone + Send> Node<F> {
     /// No other node is attached to acknowledge it, or the medium lost it —
     /// both retryable, as a CAN controller retries an unacknowledged frame.
     pub fn transmit(&self, frame: &F) -> Result<()> {
-        let mut air = lock(&self.air);
+        let mut air = self.air.lock();
         air.carried += 1;
         let carried = air.carried;
         if air
@@ -113,7 +133,9 @@ impl<F: Clone + Send> Node<F> {
                 heard = true;
             }
         }
+        drop(air);
         if heard {
+            self.air.notify_all();
             Ok(())
         } else {
             Err(TransportError::retryable(
@@ -129,20 +151,18 @@ impl<F: Clone + Send> Node<F> {
     /// Never on this medium; the signature is a medium's.
     pub fn receive(&self, timeout: Duration) -> Result<Option<F>> {
         let deadline = Instant::now() + timeout;
+        let mut air = self.air.lock();
         loop {
-            if let Some(frame) = lock(&self.air).inboxes[self.index].pop_front() {
+            if let Some(frame) = air.inboxes[self.index].pop_front() {
                 return Ok(Some(frame));
             }
-            if Instant::now() >= deadline {
-                return Ok(None);
+            let (again, due) = air.wait_until(deadline);
+            air = again;
+            if due {
+                return Ok(air.inboxes[self.index].pop_front());
             }
-            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -198,5 +218,13 @@ mod tests {
         });
         assert_eq!(b.receive(Duration::from_secs(2)).expect("waited"), Some(9));
         sender.join().expect("joined").expect("sent");
+    }
+
+    #[test]
+    fn a_medium_and_its_node_say_their_name() {
+        let medium: Medium<u8> = Medium::new("can0");
+        let node = medium.node();
+        assert_eq!(format!("{medium:?}"), "Medium { name: \"can0\", .. }");
+        assert_eq!(format!("{node:?}"), "Node { name: \"can0\", index: 0, .. }");
     }
 }
